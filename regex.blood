@@ -1,0 +1,336 @@
+/// bloodregex: a small regular-expression engine for Blood.
+/// Thompson NFA construction from a recursive-descent parse, then a lock-step NFA
+/// simulation — no backtracking, so there are no catastrophic patterns.
+/// Syntax: literals, `.`, `*` `+` `?`, `|`, `(...)`, `[a-z] [^...]`, `\d \w \s \D \W \S`,
+/// `\x` escapes, `^` (only at index 0) and `$` (only at end of text).
+namespace bloodregex
+
+@derive(Copy, std.Eq)
+pub enum Op { Match, Char, Any, Class, Split, Jmp, Bol, Eol }
+
+@derive(Copy)
+pub struct State {
+    op: Op,
+    ch: u8,
+    cls: u64,
+    out: u64,
+    out1: u64,
+}
+
+@derive(Copy)
+pub struct ByteClass {
+    neg: bool,
+    bits: [u64; 4],
+}
+
+pub struct Prog {
+    states: Vec<State>,
+    classes: Vec<ByteClass>,
+    start: u64,
+}
+
+@derive(Copy)
+pub struct Match { start: i64, end: i64 }
+
+@derive(std.Eq, std.Show)
+pub enum RegexError {
+    UnexpectedParen,
+    UnclosedParen,
+    UnclosedClass,
+    TrailingBackslash,
+    BadRepeat,
+}
+
+@derive(Copy)
+struct Slot { st: u64, which: u8 }
+
+struct Frag { has: bool, start: u64, outs: Vec<Slot> }
+
+struct P { pat: str, pos: u64, states: Vec<State>, classes: Vec<ByteClass> }
+
+fn p_peek(p: P) -> i32 {
+    if p.pos < p.pat.len() { std.u8.to_i32(p.pat.byte(p.pos)) } else { 0 - 1 }
+}
+
+fn single(s: u64) -> Frag {
+    Frag { has: true, start: s, outs: [Slot { st: s, which: 0 }] }
+}
+
+fn empty_frag() -> Frag { Frag { has: false, start: 0, outs: [] } }
+
+fn push_state(mut p: P, op: Op, ch: u8, cls: u64, out: u64, out1: u64) -> u64 {
+    let idx = p.states.len()
+    p.states.push(State { op: op, ch: ch, cls: cls, out: out, out1: out1 })
+    idx
+}
+
+fn epsilon(mut p: P) -> Frag {
+    let s = push_state(mut p, Op.Jmp, 0, 0, 0, 0)
+    single(s)
+}
+
+fn ensure(mut p: P, f: Frag) -> Frag {
+    if f.has { f } else { epsilon(mut p) }
+}
+
+fn patch(mut p: P, outs: Vec<Slot>, target: u64) {
+    for s in outs {
+        if s.which == 0 { p.states[s.st].out = target } else { p.states[s.st].out1 = target }
+    }
+}
+
+fn star(mut p: P, f: Frag) -> Frag {
+    let s = push_state(mut p, Op.Split, 0, 0, f.start, 0)
+    patch(mut p, f.outs, s)
+    let outs: Vec<Slot> = [Slot { st: s, which: 1 }]
+    Frag { has: true, start: s, outs: outs }
+}
+
+fn plus(mut p: P, f: Frag) -> Frag {
+    let s = push_state(mut p, Op.Split, 0, 0, f.start, 0)
+    patch(mut p, f.outs, s)
+    let outs: Vec<Slot> = [Slot { st: s, which: 1 }]
+    Frag { has: true, start: f.start, outs: outs }
+}
+
+fn optional(mut p: P, f: Frag) -> Frag {
+    let s = push_state(mut p, Op.Split, 0, 0, f.start, 0)
+    let outs: Vec<Slot> = []
+    for o in f.outs { outs.push(Slot { st: o.st, which: o.which }) }
+    outs.push(Slot { st: s, which: 1 })
+    Frag { has: true, start: s, outs: outs }
+}
+
+fn set_bit(mut cl: ByteClass, code: u64) {
+    let w = code / 64
+    let b: u64 = 1 << (code % 64)
+    cl.bits[w] = cl.bits[w] | b
+}
+
+fn class_has(cl: ByteClass, code: u64) -> bool {
+    let w = code / 64
+    let b: u64 = 1 << (code % 64)
+    let hit: bool = (cl.bits[w] & b) != 0
+    if cl.neg { !hit } else { hit }
+}
+
+fn builtin_class(mut p: P, e: u8) -> u64 {
+    let cl = ByteClass { neg: false, bits: [0, 0, 0, 0] }
+    let lo: u8 = if e == 'D' || e == 'W' || e == 'S' { e + 32 } else { e }
+    if e == 'D' || e == 'W' || e == 'S' { cl.neg = true }
+    if lo == 'd' {
+        for code in 48..58u64 { set_bit(mut cl, code); }
+    } else if lo == 'w' {
+        for code in 48..58u64 { set_bit(mut cl, code) }
+        for code in 65..91u64 { set_bit(mut cl, code) }
+        for code in 97..123u64 { set_bit(mut cl, code) }
+        set_bit(mut cl, 95)
+    } else if lo == 's' {
+        set_bit(mut cl, 32)
+        set_bit(mut cl, 9)
+        set_bit(mut cl, 10)
+        set_bit(mut cl, 13)
+        set_bit(mut cl, 12)
+        set_bit(mut cl, 11)
+    }
+    let idx = p.classes.len()
+    p.classes.push(cl)
+    idx
+}
+
+fn parse_class(mut p: P) -> u64 fails { RegexError } {
+    p.pos += 1
+    let cl = ByteClass { neg: false, bits: [0, 0, 0, 0] }
+    if p_peek(p) == 94 {
+        cl.neg = true
+        p.pos += 1
+    }
+    loop {
+        let c = p_peek(p)
+        if c < 0 { fail RegexError.UnclosedClass }
+        if c == 93 { p.pos += 1; break }
+        let lo = p.pat.byte(p.pos)
+        p.pos += 1
+        let hi: u8 = lo
+        if p_peek(p) == 45 && p.pos + 1 < p.pat.len() && p.pat.byte(p.pos + 1) != 93 {
+            p.pos += 1
+            hi = p.pat.byte(p.pos)
+            p.pos += 1
+        }
+        for code in std.u8.to_u64(lo)..std.u8.to_u64(hi) + 1 { set_bit(mut cl, code) }
+    }
+    let idx = p.classes.len()
+    p.classes.push(cl)
+    idx
+}
+
+fn parse_atom(mut p: P) -> Frag fails { RegexError } {
+    let c = p_peek(p)
+    if c < 0 { return empty_frag() }
+    let b = p.pat.byte(p.pos)
+    let f: Frag = if b == '(' {
+        p.pos += 1
+        let inner = parse_alt(mut p)?
+        if p_peek(p) != 41 { fail RegexError.UnclosedParen }
+        p.pos += 1
+        ensure(mut p, inner)
+    } else if b == '.' {
+        p.pos += 1
+        single(push_state(mut p, Op.Any, 0, 0, 0, 0))
+    } else if b == '[' {
+        let ci = parse_class(mut p)?
+        single(push_state(mut p, Op.Class, 0, ci, 0, 0))
+    } else if b == '^' {
+        p.pos += 1
+        single(push_state(mut p, Op.Bol, 0, 0, 0, 0))
+    } else if b == '$' {
+        p.pos += 1
+        single(push_state(mut p, Op.Eol, 0, 0, 0, 0))
+    } else if b == '\\' {
+        p.pos += 1
+        if p.pos >= p.pat.len() { fail RegexError.TrailingBackslash }
+        let e = p.pat.byte(p.pos)
+        p.pos += 1
+        if e == 'd' || e == 'w' || e == 's' || e == 'D' || e == 'W' || e == 'S' {
+            let ci = builtin_class(mut p, e)
+            single(push_state(mut p, Op.Class, 0, ci, 0, 0))
+        } else {
+            single(push_state(mut p, Op.Char, e, 0, 0, 0))
+        }
+    } else if b == '*' || b == '+' || b == '?' {
+        fail RegexError.BadRepeat
+    } else {
+        p.pos += 1
+        single(push_state(mut p, Op.Char, b, 0, 0, 0))
+    }
+    let q = p_peek(p)
+    if q == 42 { p.pos += 1; return star(mut p, f) }
+    if q == 43 { p.pos += 1; return plus(mut p, f) }
+    if q == 63 { p.pos += 1; return optional(mut p, f) }
+    f
+}
+
+fn parse_concat(mut p: P) -> Frag fails { RegexError } {
+    let acc = empty_frag()
+    loop {
+        let c = p_peek(p)
+        if c < 0 || c == 41 || c == 124 { break }
+        let f = parse_atom(mut p)?
+        if !acc.has {
+            acc = f
+        } else {
+            let first = acc.start
+            patch(mut p, acc.outs, f.start)
+            let outs: Vec<Slot> = []
+            for o in f.outs { outs.push(Slot { st: o.st, which: o.which }) }
+            acc = Frag { has: true, start: first, outs: outs }
+        }
+    }
+    acc
+}
+
+fn parse_alt(mut p: P) -> Frag fails { RegexError } {
+    let left = parse_concat(mut p)?
+    let acc = if left.has { left } else { epsilon(mut p) }
+    loop {
+        if p_peek(p) != 124 { break }
+        p.pos += 1
+        let right0 = parse_concat(mut p)?
+        let right = if right0.has { right0 } else { epsilon(mut p) }
+        let ls = acc.start
+        let s = push_state(mut p, Op.Split, 0, 0, ls, right.start)
+        let outs: Vec<Slot> = []
+        for o in acc.outs { outs.push(Slot { st: o.st, which: o.which }) }
+        for o in right.outs { outs.push(Slot { st: o.st, which: o.which }) }
+        acc = Frag { has: true, start: s, outs: outs }
+    }
+    acc
+}
+
+/// Compiles a pattern into an NFA program.
+pub fn compile(pattern: str) -> Prog fails { RegexError } {
+    let p = P { pat: pattern.clone(), pos: 0, states: [], classes: [] }
+    let f = parse_alt(mut p)?
+    if p.pos < p.pat.len() { fail RegexError.UnexpectedParen }
+    let m = p.states.len()
+    p.states.push(State { op: Op.Match, ch: 0, cls: 0, out: 0, out1: 0 })
+    let start = if f.has { f.start } else { m }
+    patch(mut p, f.outs, m)
+    Prog { states: p.states, classes: p.classes, start: start }
+}
+
+fn closure_walk(p: Prog, idx: u64, pos: u64, n: u64, mut seen: Vec<bool>, mut out: Vec<u64>) {
+    if seen[idx] { return }
+    seen[idx] = true
+    let s = p.states[idx]
+    if s.op == Op.Jmp {
+        closure_walk(p, s.out, pos, n, mut seen, mut out)
+    } else if s.op == Op.Split {
+        closure_walk(p, s.out, pos, n, mut seen, mut out)
+        closure_walk(p, s.out1, pos, n, mut seen, mut out)
+    } else if s.op == Op.Bol {
+        if pos == 0 { closure_walk(p, s.out, pos, n, mut seen, mut out) }
+    } else if s.op == Op.Eol {
+        if pos == n { closure_walk(p, s.out, pos, n, mut seen, mut out) }
+    } else {
+        out.push(idx)
+    }
+}
+
+fn step_ok(p: Prog, st: State, b: u8) -> bool {
+    if st.op == Op.Char { st.ch == b }
+    else if st.op == Op.Any { true }
+    else if st.op == Op.Class { class_has(p.classes[st.cls], std.u8.to_u64(b)) }
+    else { false }
+}
+
+fn match_from(p: Prog, text: str, start: u64) -> i64 {
+    let n = text.len()
+    let seen: Vec<bool> = []
+    for _ in 0..p.states.len() { seen.push(false) }
+    let cur: Vec<u64> = []
+    closure_walk(p, p.start, start, n, mut seen, mut cur)
+    let pos: u64 = start
+    let best: i64 = 0 - 1
+    loop {
+        for st in cur {
+            if p.states[st].op == Op.Match { best = pos.to_i64() }
+        }
+        if pos >= n { return best }
+        let b = text.byte(pos)
+        let nxt: Vec<u64> = []
+        let seen2: Vec<bool> = []
+        for _ in 0..p.states.len() { seen2.push(false) }
+        for st in cur {
+            if step_ok(p, p.states[st], b) {
+                closure_walk(p, p.states[st].out, pos + 1, n, mut seen2, mut nxt)
+            }
+        }
+        cur = nxt
+        pos += 1
+        if cur.len() == 0 { return best }
+    }
+}
+
+/// True when the pattern matches anywhere in `text`.
+pub fn is_match(p: Prog, text: str) -> bool {
+    for s in 0..text.len() + 1 {
+        if match_from(p, text, s) >= 0 { return true }
+    }
+    false
+}
+
+/// Leftmost-longest (POSIX-style) match, or start = end = -1 when there is none.
+pub fn find(p: Prog, text: str) -> Match {
+    for s in 0..text.len() + 1 {
+        let e = match_from(p, text, s)
+        if e >= 0 { return Match { start: s.to_i64(), end: e } }
+    }
+    Match { start: 0 - 1, end: 0 - 1 }
+}
+
+/// One-call helper: does `pattern` match `text`?
+pub fn matches(pattern: str, text: str) -> bool fails { RegexError } {
+    let p = compile(pattern)?
+    is_match(p, text)
+}

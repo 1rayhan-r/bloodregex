@@ -1,0 +1,81 @@
+namespace bloodregex
+
+fn m(pat: str, text: str) -> bool {
+    try { matches(pat, text)? } catch { _ => false }
+}
+
+fn rejects(pat: str) -> bool {
+    let r = try { compile(pat)? } catch { _ => return true }
+    false
+}
+
+test "literals, unanchored search and anchors" {
+    assert m("abc", "abc")
+    assert m("abc", "xxabcxx")
+    assert !m("abc", "abx")
+    assert m("^abc$", "abc")
+    assert !m("^abc$", "xabc")
+    assert !m("^abc$", "abcx")
+}
+
+test "dot, star, plus, question" {
+    assert m("a.c", "abc")
+    assert !m("a.c", "ac")
+    assert m("ab*c", "ac")
+    assert m("ab*c", "abbbc")
+    assert !m("ab+c", "ac")
+    assert m("ab+c", "abc")
+    assert m("ab?c", "ac")
+    assert m("ab?c", "abc")
+    assert !m("ab?c", "abbc")
+}
+
+test "alternation and groups" {
+    assert m("cat|dog", "hotdog")
+    assert m("cat|dog", "cat")
+    assert !m("cat|dog", "cow")
+    assert m("(ab)+", "abab")
+    assert m("(a|b)c", "bc")
+    assert !m("(a|b)c", "cc")
+}
+
+test "character classes and builtins" {
+    assert m("[a-z]+", "123abc")
+    assert m("[^0-9]+", "abc")
+    assert !m("[0-9]+", "abc")
+    assert m("[0-9]+", "abc123")
+    assert m("\\d+", "abc123")
+    assert m("\\w+", "hello!")
+    assert m("\\s", "a b")
+    assert !m("\\d", "abc")
+}
+
+test "escaped literals" {
+    assert !m("a\\.c", "abc")
+    assert m("a\\.c", "a.c")
+    assert m("\\*", "a*b")
+}
+
+test "find returns the leftmost span" {
+    let p = compile("(ab)+")?
+    let r = find(p, "xxababab!")
+    assert r.start == 2
+    assert r.end == 8
+    let none = find(p, "zzz")
+    assert none.start == 0 - 1
+    assert none.end == 0 - 1
+}
+
+test "no catastrophic backtracking on (a+)+b" {
+    let p = compile("(a+)+b")?
+    assert !is_match(p, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert is_match(p, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaab")
+}
+
+test "bad patterns are rejected" {
+    assert rejects("*a")
+    assert rejects("(ab")
+    assert rejects("[abc")
+    assert rejects("a\\")
+    assert rejects("a)")
+}

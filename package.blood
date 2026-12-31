@@ -1,0 +1,5 @@
+Package {
+    name: "bloodregex"
+    version: "0.1.0"
+    entry: "bloodregex.main"
+}

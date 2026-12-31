@@ -1,0 +1,11 @@
+namespace bloodregex
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let p = try { compile("(ab)+")? } catch { _ => return }
+    let r = find(p, "xxababab!")
+    std.sys.Stdio.write_out("start=")?
+    std.sys.Stdio.write_out(std.text.show(r.start))?
+    std.sys.Stdio.write_out(" end=")?
+    std.sys.Stdio.write_out(std.text.show(r.end))?
+    std.sys.Stdio.write_out("\n")?
+}
